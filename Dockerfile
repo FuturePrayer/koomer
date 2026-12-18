@@ -1,5 +1,5 @@
-# 使用官方的OpenJDK镜像作为基础镜像
-FROM openjdk:25
+# 使用 Java 25 运行已打包的 JAR
+FROM eclipse-temurin:25-jre
 
 # 设置工作目录
 WORKDIR /app

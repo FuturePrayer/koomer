@@ -122,6 +122,35 @@ docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaw
 
 3. 其他支持 SOCKS5 的应用程序
 
+## GitHub Actions 自动发布
+
+`.github/workflows/release.yml` 使用 JDK 25 打包并检查 JAR，再构建一次 Docker 镜像。工作流默认推送到 GHCR，配置了自定义仓库时会同时推送到两个仓库。每个仓库都获得版本号和 `latest` 两个标签。镜像推送成功后，工作流将 `koomer-server.jar` 和 `koomer-server.jar.sha256` 上传到 GitHub Releases。
+
+### 镜像仓库配置
+
+GHCR 使用 GitHub 自动提供的 `GITHUB_TOKEN`。镜像名取自小写的 GitHub 仓库路径，例如 `ghcr.io/futureprayer/koomer`。工作流已声明 `packages: write` 和 `contents: write` 权限。若 GHCR 已有同名包，请确认该仓库有写入权限。
+
+如需同时推送到自定义仓库，在 **Settings → Secrets and variables → Actions** 中添加以下配置。
+
+| 类型 | 名称 | 用途 |
+| --- | --- | --- |
+| Variable | `DOCKER_IMAGE` | 完整镜像名，省略协议和标签，例如 `swr.cn-east-3.myhuaweicloud.com/suhoan/koomer` |
+| Secret | `DOCKER_USERNAME` | 自定义仓库的用户名 |
+| Secret | `DOCKER_PASSWORD` | 具有推送权限的密码或访问令牌 |
+
+留空或删除 `DOCKER_IMAGE` 即可仅发布到 GHCR。
+
+### 发布新版本
+
+更新根 `pom.xml` 的项目版本和两个子模块的父版本，提交并推送代码后，推送与版本号一致的 Git 标签。以 `1.1` 为例，工作流接受 `v1.1` 或 `1.1`，二选一即可。
+
+```bash
+git tag v1.1
+git push origin v1.1
+```
+
+也可以在 **Actions → Release → Run workflow** 中手动发布。选择分支时，工作流使用 `v` 加项目版本作为发布标签。下载两个发布附件后，在同一目录运行 `sha256sum -c koomer-server.jar.sha256` 即可校验 JAR。
+
 ## 开发说明
 
 ### 模块说明
