@@ -2,14 +2,13 @@ package cn.suhoan.koomer.handler;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.*;
-import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.socksx.v5.*;
+import io.netty.resolver.AddressResolverGroup;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.Inet6Address;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 
 /**
@@ -19,6 +18,15 @@ import java.net.InetSocketAddress;
 public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Socks5CommandRequest> {
 
     private static final Logger log = LoggerFactory.getLogger(Socks5CommandRequestHandler.class);
+    private final AddressResolverGroup<InetSocketAddress> resolvers;
+
+    public Socks5CommandRequestHandler() {
+        this(null);
+    }
+
+    public Socks5CommandRequestHandler(AddressResolverGroup<InetSocketAddress> resolvers) {
+        this.resolvers = resolvers;
+    }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, Socks5CommandRequest request) {
@@ -79,63 +87,37 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Soc
     }
 
     private void handleUdpAssociate(ChannelHandlerContext ctx, Socks5CommandRequest request) {
-        // 获取服务端本地地址
-        InetSocketAddress localAddress = (InetSocketAddress) ctx.channel().localAddress();
-        // 获取服务器的 IP 地址字符串
-        String serverIp = localAddress.getHostString();
-
-        // 获取远程地址
-        InetSocketAddress remoteAddress = (InetSocketAddress) ctx.channel().remoteAddress();
-        // 获取客户端的 IP 地址字符串
-        String clientIp = remoteAddress.getHostString();
-        int clientPort = remoteAddress.getPort();
-
-        // 使用当前TCP连接的EventLoop，避免创建新线程池
-        Bootstrap udpBootstrap = new Bootstrap();
-        udpBootstrap.group(ctx.channel().eventLoop())
+        Channel tcp = ctx.channel();
+        InetSocketAddress local = (InetSocketAddress) tcp.localAddress();
+        ChannelFuture bind = new Bootstrap().group(tcp.eventLoop())
                 .channel(NioDatagramChannel.class)
-                .handler(new ChannelInitializer<NioDatagramChannel>() {
-                    @Override
-                    protected void initChannel(NioDatagramChannel ch) {
-                        ch.pipeline().addLast(new Socks5UdpServerHandler(ctx.channel()));
-                    }
-                });
+                // 一次 receive 必须能接收完整数据报，超出的字节无法补读。
+                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(65536))
+                .handler(new Socks5UdpServerHandler(tcp, resolvers))
+                .bind(local.getAddress(), 0);
 
-        // 绑定到服务器IP的随机端口
-        ChannelFuture bindFuture = udpBootstrap.bind(serverIp, 0);
-
-        bindFuture.addListener((ChannelFutureListener) future -> {
-            if (future.isSuccess()) {
-                // 获取UDP服务器地址
-                InetSocketAddress udpServerAddress = (InetSocketAddress) future.channel().localAddress();
-                log.info("UDP server started at {}:{}, bind with client {}:{}", serverIp, udpServerAddress.getPort(), clientIp, clientPort);
-
-                // 发送成功响应，包含UDP服务器地址
-                int port = udpServerAddress.getPort();
-                InetAddress udpServerSocketAddress = new InetSocketAddress(serverIp, port).getAddress();
-                String hostAddress = udpServerSocketAddress.getHostAddress();
-                Socks5CommandResponse response = new DefaultSocks5CommandResponse(
-                        Socks5CommandStatus.SUCCESS,
-                        udpServerSocketAddress instanceof Inet6Address ? Socks5AddressType.IPv6 : Socks5AddressType.IPv4,
-                        hostAddress,
-                        port
-                );
-
-                ctx.writeAndFlush(response).addListener(f -> {
-                    if (!f.isSuccess()) {
-                        future.channel().close();
-                        ctx.close();
-                    }
-                });
-
-                // 移除TCP管道中的SOCKS5解码器/编码器，UDP ASSOCIATE后TCP连接仅用于保活
-                removeSocksPipelineHandlers(ctx);
-
-                // 保存UDP通道引用，以便在TCP连接关闭时关闭UDP服务器
-                ctx.channel().attr(Socks5UdpServerHandler.UDP_CHANNEL_KEY).set(future.channel());
-            } else {
-                sendErrorResponse(ctx, request, Socks5CommandStatus.FAILURE);
+        // 握手后命令处理器会被移除，直接监听通道关闭，覆盖绑定过程中的断开。
+        Channel udp = bind.channel();
+        tcp.closeFuture().addListener(f -> udp.close());
+        bind.addListener(future -> {
+            if (!tcp.isActive()) {
+                udp.close();
+                return;
             }
+            if (!future.isSuccess()) {
+                sendErrorResponse(ctx, request, Socks5CommandStatus.FAILURE);
+                return;
+            }
+
+            udp.closeFuture().addListener(f -> tcp.close());
+            InetSocketAddress bound = (InetSocketAddress) udp.localAddress();
+            log.info("UDP server started at {}, bind with client {}", bound, tcp.remoteAddress());
+            Socks5AddressType type = bound.getAddress() instanceof Inet6Address
+                    ? Socks5AddressType.IPv6 : Socks5AddressType.IPv4;
+            ctx.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.SUCCESS,
+                            type, bound.getAddress().getHostAddress(), bound.getPort()))
+                    .addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
+            removeSocksPipelineHandlers(ctx);
         });
     }
 
@@ -163,23 +145,9 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Soc
     }
 
     private void removePipelineHandler(ChannelPipeline pipeline, Class<? extends ChannelHandler> handlerType) {
-        try {
-            if (pipeline.get(handlerType) != null) {
-                pipeline.remove(handlerType);
-            }
-        } catch (Exception e) {
-            // ignore if handler not found
+        if (pipeline.get(handlerType) != null) {
+            pipeline.remove(handlerType);
         }
-    }
-
-    @Override
-    public void channelInactive(ChannelHandlerContext ctx) {
-        // 当TCP连接关闭时，关闭关联的UDP服务器
-        Channel udpChannel = ctx.channel().attr(Socks5UdpServerHandler.UDP_CHANNEL_KEY).get();
-        if (udpChannel != null) {
-            udpChannel.close();
-        }
-        ctx.fireChannelInactive();
     }
 
     @Override

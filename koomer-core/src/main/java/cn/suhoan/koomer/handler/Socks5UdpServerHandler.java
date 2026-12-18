@@ -5,15 +5,25 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
-import io.netty.handler.codec.socksx.v5.*;
-import io.netty.util.AttributeKey;
-import io.netty.util.NetUtil;
+import io.netty.channel.socket.nio.NioDatagramChannel;
+import io.netty.handler.codec.socksx.v5.Socks5AddressType;
+import io.netty.resolver.AddressResolverGroup;
+import io.netty.resolver.dns.DnsAddressResolverGroup;
+import io.netty.resolver.dns.DnsServerAddressStreamProviders;
+import io.netty.util.concurrent.Future;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * @author wangzefeng
@@ -22,164 +32,180 @@ import java.util.concurrent.ConcurrentMap;
 public class Socks5UdpServerHandler extends SimpleChannelInboundHandler<DatagramPacket> {
 
     private static final Logger log = LoggerFactory.getLogger(Socks5UdpServerHandler.class);
+    static final int MAX_TARGETS = 1024;
+    static final int MAX_PENDING_LOOKUPS = 64;
 
-    // 用于保存UDP通道引用的AttributeKey
-    public static final AttributeKey<Channel> UDP_CHANNEL_KEY = AttributeKey.valueOf("UDP_CHANNEL");
+    // 每个关联只有一个客户端，收发和解析回调都在同一 EventLoop 上执行。
+    private final Channel clientChannel;
+    private final LinkedHashSet<InetSocketAddress> targets = new LinkedHashSet<>();
+    private record PendingDatagram(ByteBuf payload, ScheduledFuture<?> timeout) {
+        void release() {
+            timeout.cancel(false);
+            payload.release();
+        }
+    }
 
-    // 目标已解析地址 → 客户端地址的反向映射（支持多个目标）
-    private final ConcurrentMap<InetSocketAddress, InetSocketAddress> targetToClientMap = new ConcurrentHashMap<>();
-
-    private final Channel clientChannel; // 与客户端的TCP连接通道
-    private InetSocketAddress clientUdpAddress; // 客户端UDP地址
+    private final Map<Future<InetSocketAddress>, PendingDatagram> pending = new HashMap<>();
+    private AddressResolverGroup<InetSocketAddress> resolvers;
+    private InetSocketAddress clientUdpAddress;
 
     public Socks5UdpServerHandler(Channel clientChannel) {
-        super(false);
+        this(clientChannel, null);
+    }
+
+    public Socks5UdpServerHandler(Channel clientChannel, AddressResolverGroup<InetSocketAddress> resolvers) {
         this.clientChannel = clientChannel;
+        this.resolvers = resolvers;
     }
 
     @Override
-    protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
+    protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) throws UnknownHostException {
+        if (!clientChannel.isActive()) {
+            return;
+        }
         InetSocketAddress sender = packet.sender();
-
-        // 检查来源是否是客户端
-        if (isClientPacket(sender)) {
-            handleClientPacket(ctx, packet);
-        } else {
-            // 目标服务器返回的数据
-            handleTargetResponse(ctx, packet);
-        }
-    }
-
-    private boolean isClientPacket(InetSocketAddress sender) {
-        // 如果已经确定了客户端UDP地址，直接比较
-        if (clientUdpAddress != null) {
-            return clientUdpAddress.equals(sender);
-        }
-
-        // 第一次收到数据包，检查IP是否与TCP连接的客户端IP一致
-        if (clientChannel.isActive()) {
-            InetSocketAddress tcpClientAddr = (InetSocketAddress) clientChannel.remoteAddress();
-            if (tcpClientAddr != null && sender.getAddress().equals(tcpClientAddr.getAddress())) {
-                // 锁定客户端UDP地址
-                clientUdpAddress = sender;
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-
-    private void handleClientPacket(ChannelHandlerContext ctx, DatagramPacket packet) {
-        InetSocketAddress clientAddress = packet.sender();
-        ByteBuf buf = packet.content();
-
-        try {
-            // 解析SOCKS5 UDP头部
-            // 跳过RSV（2字节）和FRAG（1字节）
-            buf.skipBytes(3);
-
-            // 读取地址类型
-            byte addrType = buf.readByte();
-            String dstAddr;
-            int dstPort;
-
-            // 根据地址类型读取目标地址
-            if (addrType == Socks5AddressType.IPv4.byteValue()) {
-                byte[] addrBytes = new byte[4];
-                buf.readBytes(addrBytes);
-                dstAddr = NetUtil.bytesToIpAddress(addrBytes);
-            } else if (addrType == Socks5AddressType.DOMAIN.byteValue()) {
-                int domainLength = buf.readByte() & 0xFF;
-                byte[] domainBytes = new byte[domainLength];
-                buf.readBytes(domainBytes);
-                dstAddr = new String(domainBytes);
-            } else if (addrType == Socks5AddressType.IPv6.byteValue()) {
-                byte[] addrBytes = new byte[16];
-                buf.readBytes(addrBytes);
-                dstAddr = NetUtil.bytesToIpAddress(addrBytes);
-            } else {
-                // 未知地址类型，丢弃数据包
+        if (clientUdpAddress == null) {
+            InetSocketAddress peer = (InetSocketAddress) clientChannel.remoteAddress();
+            if (peer == null || !peer.getAddress().equals(sender.getAddress())) {
                 return;
             }
-
-            // 读取目标端口
-            dstPort = buf.readUnsignedShort();
-
-            // 剩余数据是实际要转发的UDP数据
-            ByteBuf data = buf.readBytes(buf.readableBytes());
-
-            // 创建目标地址（构造函数会触发DNS解析，解析后的IP可用于匹配响应）
-            InetSocketAddress targetAddress = new InetSocketAddress(dstAddr, dstPort);
-
-            // 保存已解析的目标地址 → 客户端地址的反向映射
-            // 使用已解析的IP地址作为key，这样当目标服务器响应时可以正确匹配
-            InetSocketAddress resolvedTarget = new InetSocketAddress(targetAddress.getAddress(), dstPort);
-            targetToClientMap.put(resolvedTarget, clientAddress);
-
-            // 转发数据到目标服务器
-            ctx.writeAndFlush(new DatagramPacket(data, targetAddress)).addListener(future -> {
-                if (!future.isSuccess()) {
-                    log.warn("Failed to forward UDP packet to {}:{}", dstAddr, dstPort, future.cause());
-                    targetToClientMap.remove(resolvedTarget);
-                }
-            });
-        } finally {
-            // 释放原始DatagramPacket（autoRelease=false，需要手动释放）
-            packet.release();
+        } else if (!clientUdpAddress.equals(sender)) {
+            if (targets.contains(sender)) {
+                handleTargetResponse(ctx, packet);
+            }
+            return;
         }
+
+        ByteBuf data = packet.content();
+        InetSocketAddress target = readTarget(data);
+        if (target == null) {
+            return;
+        }
+        // 只有完整合法的首包才能确定客户端的 UDP 源端口。
+        clientUdpAddress = sender;
+        if (target.isUnresolved()) {
+            resolveAndForward(ctx, target, data);
+        } else {
+            forward(ctx, target, data.retainedSlice());
+        }
+    }
+
+    private static InetSocketAddress readTarget(ByteBuf buf) throws UnknownHostException {
+        // 不支持 SOCKS5 分片。丢弃非法数据报，保持关联可用。
+        if (!buf.isReadable(4) || buf.readUnsignedShort() != 0 || buf.readByte() != 0) {
+            return null;
+        }
+        byte type = buf.readByte();
+        if (type == Socks5AddressType.DOMAIN.byteValue()) {
+            if (!buf.isReadable()) {
+                return null;
+            }
+            int length = buf.readUnsignedByte();
+            if (length == 0 || !buf.isReadable(length + 2)) {
+                return null;
+            }
+            String host = buf.readCharSequence(length, StandardCharsets.US_ASCII).toString();
+            int port = buf.readUnsignedShort();
+            return port == 0 || host.isBlank() ? null : InetSocketAddress.createUnresolved(host, port);
+        }
+
+        int length;
+        if (type == Socks5AddressType.IPv4.byteValue()) {
+            length = 4;
+        } else if (type == Socks5AddressType.IPv6.byteValue()) {
+            length = 16;
+        } else {
+            return null;
+        }
+        if (!buf.isReadable(length + 2)) {
+            return null;
+        }
+        byte[] address = new byte[length];
+        buf.readBytes(address);
+        int port = buf.readUnsignedShort();
+        return port == 0 ? null : new InetSocketAddress(InetAddress.getByAddress(address), port);
+    }
+
+    private void resolveAndForward(ChannelHandlerContext ctx, InetSocketAddress target, ByteBuf data) {
+        if (pending.size() >= MAX_PENDING_LOOKUPS) {
+            return;
+        }
+        if (resolvers == null) {
+            // 独立使用处理器时按需创建，服务器传入的共享解析器由服务器关闭。
+            resolvers = new DnsAddressResolverGroup(NioDatagramChannel.class,
+                    DnsServerAddressStreamProviders.platformDefault());
+            ctx.channel().closeFuture().addListener(f -> resolvers.close());
+        }
+        Future<InetSocketAddress> lookup = resolvers.getResolver(ctx.executor()).resolve(target);
+        if (lookup.isDone()) {
+            if (lookup.isSuccess()) {
+                forward(ctx, lookup.getNow(), data.retainedSlice());
+            }
+            return;
+        }
+
+        // 限制单个包等待 DNS 的总时间，不取消同一域名的共享查询。
+        ScheduledFuture<?> timeout = ctx.executor().schedule(() -> {
+            PendingDatagram expired = pending.remove(lookup);
+            if (expired != null) {
+                expired.payload().release();
+            }
+        }, 5, TimeUnit.SECONDS);
+        pending.put(lookup, new PendingDatagram(data.copy(), timeout));
+        lookup.addListener(f -> {
+            PendingDatagram packet = pending.remove(lookup);
+            if (packet == null) {
+                return;
+            }
+            if (!f.isSuccess() || !clientChannel.isActive() || !ctx.channel().isActive()) {
+                packet.release();
+                return;
+            }
+            packet.timeout().cancel(false);
+            forward(ctx, lookup.getNow(), packet.payload());
+        });
+    }
+
+    private void forward(ChannelHandlerContext ctx, InetSocketAddress target, ByteBuf payload) {
+        ctx.writeAndFlush(new DatagramPacket(payload, target)).addListener(f -> {
+            if (f.isSuccess() && ctx.channel().isActive()) {
+                targets.addLast(target);
+                if (targets.size() > MAX_TARGETS) {
+                    targets.removeFirst();
+                }
+            }
+        });
     }
 
     private void handleTargetResponse(ChannelHandlerContext ctx, DatagramPacket packet) {
-        try {
-            InetSocketAddress targetAddress = packet.sender();
-
-            // 通过已解析的目标地址查找对应的客户端地址
-            InetSocketAddress clientAddress = targetToClientMap.get(targetAddress);
-
-            if (clientAddress == null) {
-                // 没有找到对应的客户端，丢弃数据包
-                log.debug("No client mapping found for target {}", targetAddress);
-                return;
-            }
-
-            // 获取响应数据
-            ByteBuf data = packet.content();
-
-            // 构造SOCKS5 UDP响应头部
-            ByteBuf responseBuf = ctx.alloc().buffer();
-            // RSV: 2字节0
-            responseBuf.writeShort(0);
-            // FRAG: 1字节0
-            responseBuf.writeByte(0);
-            // ATYP: 根据目标地址类型
-            byte[] addrBytes = targetAddress.getAddress().getAddress();
-            if (addrBytes.length == 4) {
-                responseBuf.writeByte(Socks5AddressType.IPv4.byteValue());
-                responseBuf.writeBytes(addrBytes);
-            } else if (addrBytes.length == 16) {
-                responseBuf.writeByte(Socks5AddressType.IPv6.byteValue());
-                responseBuf.writeBytes(addrBytes);
-            } else {
-                // 不支持的地址类型，丢弃
-                responseBuf.release();
-                return;
-            }
-            // 端口
-            responseBuf.writeShort(targetAddress.getPort());
-            // 响应数据
-            responseBuf.writeBytes(data);
-
-            // 发送给客户端（Netty会在writeAndFlush完成后自动释放DatagramPacket及其content）
-            ctx.writeAndFlush(new DatagramPacket(responseBuf, clientAddress)).addListener(future -> {
-                if (!future.isSuccess()) {
-                    log.warn("Failed to send UDP response to client {}", clientAddress, future.cause());
-                }
-            });
-        } finally {
-            // 释放原始DatagramPacket（autoRelease=false，需要手动释放）
-            packet.release();
+        InetSocketAddress sender = packet.sender();
+        byte[] address = sender.getAddress().getAddress();
+        int size = 6 + address.length + packet.content().readableBytes();
+        int maxPayload = clientUdpAddress.getAddress() instanceof Inet6Address ? 65527 : 65507;
+        if (size > maxPayload) {
+            return;
         }
+
+        ByteBuf response = ctx.alloc().buffer(size);
+        try {
+            response.writeMedium(0); // RSV 和 FRAG
+            response.writeByte(address.length == 4 ? Socks5AddressType.IPv4.byteValue() : Socks5AddressType.IPv6.byteValue());
+            response.writeBytes(address);
+            response.writeShort(sender.getPort());
+            response.writeBytes(packet.content());
+        } catch (Throwable cause) {
+            response.release();
+            throw cause;
+        }
+        ctx.writeAndFlush(new DatagramPacket(response, clientUdpAddress));
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+        pending.values().forEach(PendingDatagram::release);
+        pending.clear();
+        targets.clear();
+        ctx.fireChannelInactive();
     }
 
     @Override

@@ -109,6 +109,16 @@ docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaw
 - 代理地址: localhost
 - 代理端口: 10808
 
+### 使用 UDP 代理
+
+客户端需要支持 SOCKS5 `UDP ASSOCIATE`。先连接 TCP 控制端口（默认 `10808`），再向握手响应中 `BND.ADDR` 和 `BND.PORT` 指定的地址发送带 SOCKS5 头的 UDP 数据报。使用期间保持 TCP 连接，断开后对应的 UDP 端口会释放。
+
+- 每个关联分配一个动态 UDP 端口。客户端尚不清楚自己的 UDP 地址时可在握手中填写 `0.0.0.0:0`。首个合法请求的源 IP 必须与 TCP 对端一致，后续沿用同一个 UDP 源端口。网络切换导致源地址或端口改变时，请重新建立关联。
+- 支持 IPv4、IPv6 和域名目标。仅转发 `FRAG=0` 的完整数据报。每个关联最多同时等待 64 个域名解析结果，每包最多等待 5 秒。回包来源须匹配最近成功发送过的 1024 个目标 IP 和端口之一。
+- 若 TCP 可用而 UDP 超时，先检查客户端能否访问握手返回的地址和动态端口，再检查防火墙与 NAT 映射。Linux 上可使用上面的 Docker `--network host` 示例。桥接网络下仅映射 `10808/tcp` 和 `10808/udp` 无法覆盖动态中继端口。
+
+下面的 HTTPS `curl` 示例仅验证 TCP。开发时可运行 `mvn -pl koomer-server -am test`，用本机回环套接字验证 UDP 握手、双向转发和端口释放。
+
 ## 使用示例
 
 启动服务后，您可以使用任何支持 SOCKS5 协议的客户端进行连接：
