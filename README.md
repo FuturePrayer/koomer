@@ -2,7 +2,7 @@
 
 Koomer 是一个基于 Netty 的 SOCKS5 代理服务器。
 
-## 1.2 版功能特性
+## 1.2.1 版功能特性
 
 - 支持 `CONNECT`（主动建立 TCP 连接）、`BIND`（等待 TCP 对端接入）和 `UDP ASSOCIATE`（UDP 转发）。
 - 仅支持无认证和用户名/密码认证。方法协商、可选认证和命令请求共用 10 秒握手总超时。
@@ -56,9 +56,7 @@ cd koomer
 mvn clean package
 ```
 
-### 运行服务
-
-1. 使用java命令直接启动
+### 使用 Java 启动
 
 ```bash
 # 运行打包后的jar文件
@@ -67,7 +65,7 @@ java -jar koomer-server/target/koomer-server.jar [-l 0.0.0.0] [-p 10808]
 # 启用身份验证及IP封禁策略
 java -jar koomer-server/target/koomer-server.jar -a -u myusername -w changeit --max-attempts 5 --auth-window 300 --ban-duration 600
 
-# 查看版本，输出 koomer 1.2
+# 查看版本，输出 koomer 1.2.1
 java -jar koomer-server/target/koomer-server.jar --version
 
 # 查看帮助
@@ -96,11 +94,15 @@ java -jar koomer-server/target/koomer-server.jar --help
 - 封禁到期后自动解除，失败计数重置。
 - 认证成功会清除该IP之前的失败记录。
 
-2. 使用docker启动
+### 使用 Docker 启动
+
+以下示例适用于 Linux。默认关闭认证，示例仅监听本机。如需远程访问，请配置认证和防火墙，并按需更改监听地址。
 
 ```bash
-docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaweicloud.com/suhoan/koomer:1.2
+docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaweicloud.com/suhoan/koomer:1.2.1 -l 127.0.0.1
 ```
+
+从 1.2.1 起，镜像使用 Java 和 JAR 的绝对路径，覆盖 `PATH` 或工作目录也能启动。升级时请保留原有网络、认证参数和挂载，使用新镜像重新创建容器。`docker restart` 会沿用旧容器的镜像和配置。若在管理面板或 Compose 中手动指定了 `entrypoint`，请恢复镜像默认入口，并确认挂载没有遮住 `/opt/java/openjdk` 或 `/app/koomer-server.jar`。
 
 ### 使用代理
 
@@ -143,7 +145,7 @@ docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaw
 
 ## GitHub Actions 自动发布
 
-`.github/workflows/release.yml` 使用 JDK 25 打包并检查 JAR，再构建一次 Docker 镜像。工作流默认推送到 GHCR，配置了自定义仓库时会同时推送到两个仓库。每个仓库都获得版本号和 `latest` 两个标签。镜像推送成功后，工作流将 `koomer-server.jar` 和 `koomer-server.jar.sha256` 上传到 GitHub Releases。
+`.github/workflows/release.yml` 使用 JDK 25 打包并检查 JAR，再构建一次 Docker 镜像。工作流通过默认入口运行 `--version`，分别验证默认环境和清空 `PATH`、更改工作目录后的环境。两次版本检查都通过后，工作流将同一镜像推送到 GHCR 和已配置的自定义仓库。两个仓库的版本号标签都推送成功后才更新 `latest`。镜像推送成功后，工作流将 `koomer-server.jar` 和 `koomer-server.jar.sha256` 上传到 GitHub Releases。
 
 ### 镜像仓库配置
 
@@ -161,11 +163,11 @@ GHCR 使用 GitHub 自动提供的 `GITHUB_TOKEN`。镜像名取自小写的 Git
 
 ### 发布新版本
 
-更新根 `pom.xml` 的项目版本、两个子模块的父版本和 `App.java` 中的命令行版本。提交并推送代码后，推送与版本号一致的 Git 标签。以 `1.2` 为例，工作流接受 `v1.2` 或 `1.2`，二选一即可。
+更新根 `pom.xml` 的项目版本、两个子模块的父版本和 `App.java` 中的命令行版本。提交并推送代码后，推送与版本号一致的 Git 标签。以 `1.2.1` 为例，工作流接受 `v1.2.1` 或 `1.2.1`，二选一即可。
 
 ```bash
-git tag v1.2
-git push origin v1.2
+git tag v1.2.1
+git push origin v1.2.1
 ```
 
 也可以在 **Actions → Release → Run workflow** 中手动发布。选择分支时，工作流使用 `v` 加项目版本作为发布标签。下载两个发布附件后，在同一目录运行 `sha256sum -c koomer-server.jar.sha256` 即可校验 JAR。
