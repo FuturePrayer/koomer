@@ -1,17 +1,14 @@
 # Koomer SOCKS5 代理服务器
 
-Koomer 是一个基于 Netty 实现的高性能 SOCKS5 代理服务器，支持 TCP 和 UDP 代理功能。
+Koomer 是一个基于 Netty 的 SOCKS5 代理服务器。
 
-## 功能特性
+## 1.2 版功能特性
 
-- ✅ 完整的 SOCKS5 协议支持
-- ✅ TCP CONNECT 命令代理
-- ✅ UDP ASSOCIATE 命令代理（UDP转发）
-- ✅ 基于 Netty 的高性能异步网络处理
-- ✅ 支持 IPv4、IPv6 和域名地址类型
-- ✅ 用户名/密码身份验证
-- ✅ IP 小黑屋（认证失败自动封禁）
-- ✅ 日志记录功能
+- 支持 `CONNECT`（主动建立 TCP 连接）、`BIND`（等待 TCP 对端接入）和 `UDP ASSOCIATE`（UDP 转发）。
+- 仅支持无认证和用户名/密码认证。方法协商、可选认证和命令请求共用 10 秒握手总超时。
+- TCP 转发支持半关闭和背压。一端停止发送后仍可接收数据，写入受阻时会暂停读取另一端的数据。
+- 支持 IPv4、IPv6 和域名，使用异步 DNS 解析域名。
+- 支持认证失败自动封禁来源 IP 和日志记录。
 
 ## 技术栈
 
@@ -34,7 +31,7 @@ koomer/
 
 - `Socks5InitialRequestHandler`: 处理SOCKS5初始握手请求
 - `Socks5PasswordAuthRequestHandler`: 处理SOCKS5密码认证请求
-- `Socks5CommandRequestHandler`: 处理SOCKS5命令请求（CONNECT/UDP_ASSOCIATE）
+- `Socks5CommandRequestHandler` 处理 `CONNECT`、`BIND` 和 `UDP ASSOCIATE` 命令请求
 - `Socks5UdpServerHandler`: 处理UDP数据转发
 - `RelayHandler`: 在客户端和目标服务器之间转发数据
 - `LoginAttemptService`: 登录尝试跟踪与IP封禁服务
@@ -70,6 +67,9 @@ java -jar koomer-server/target/koomer-server.jar [-l 0.0.0.0] [-p 10808]
 # 启用身份验证及IP封禁策略
 java -jar koomer-server/target/koomer-server.jar -a -u myusername -w changeit --max-attempts 5 --auth-window 300 --ban-duration 600
 
+# 查看版本，输出 koomer 1.2
+java -jar koomer-server/target/koomer-server.jar --version
+
 # 查看帮助
 java -jar koomer-server/target/koomer-server.jar --help
 ```
@@ -99,7 +99,7 @@ java -jar koomer-server/target/koomer-server.jar --help
 2. 使用docker启动
 
 ```bash
-docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaweicloud.com/suhoan/koomer:latest
+docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaweicloud.com/suhoan/koomer:1.2
 ```
 
 ### 使用代理
@@ -108,6 +108,15 @@ docker run -d --name koomer --network host --restart always swr.cn-east-3.myhuaw
 
 - 代理地址: localhost
 - 代理端口: 10808
+
+### 使用 BIND 等待入站 TCP 连接
+
+客户端在 `BIND` 请求中指定预期对端的 IP 或域名以及源端口。禁止使用 `0.0.0.0`、`::` 等通配 IP。请求端口非零时，对端源端口必须与之相同。填 `0` 则允许任意源端口。
+
+1. **第一次应答返回监听地址。** 代理在 TCP 控制连接的本地 IP 上动态分配监听端口，通过 `BND.ADDR` 和 `BND.PORT` 返回地址和端口。客户端将其告知对端，并保持控制连接。
+2. **第二次应答返回连接结果。** 代理最多等待 60 秒，只接受首个源 IP 和源端口均符合要求的对端。源 IP 必须匹配请求的目标 IP 或目标域名解析出的某个 IP。匹配成功后，代理返回对端的实际 IP 和端口，开始双向转发。超时则返回失败应答。
+
+使用 Docker 或 NAT 时，请确保对端能访问第一次应答返回的地址和动态 TCP 端口。仅映射 `10808/tcp` 无法覆盖该端口。
 
 ### 使用 UDP 代理
 
@@ -152,11 +161,11 @@ GHCR 使用 GitHub 自动提供的 `GITHUB_TOKEN`。镜像名取自小写的 Git
 
 ### 发布新版本
 
-更新根 `pom.xml` 的项目版本和两个子模块的父版本，提交并推送代码后，推送与版本号一致的 Git 标签。以 `1.1` 为例，工作流接受 `v1.1` 或 `1.1`，二选一即可。
+更新根 `pom.xml` 的项目版本、两个子模块的父版本和 `App.java` 中的命令行版本。提交并推送代码后，推送与版本号一致的 Git 标签。以 `1.2` 为例，工作流接受 `v1.2` 或 `1.2`，二选一即可。
 
 ```bash
-git tag v1.1
-git push origin v1.1
+git tag v1.2
+git push origin v1.2
 ```
 
 也可以在 **Actions → Release → Run workflow** 中手动发布。选择分支时，工作流使用 `v` 加项目版本作为发布标签。下载两个发布附件后，在同一目录运行 `sha256sum -c koomer-server.jar.sha256` 即可校验 JAR。

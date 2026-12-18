@@ -45,13 +45,14 @@ public class Socks5PasswordAuthRequestHandler extends SimpleChannelInboundHandle
             return;
         }
 
-        if (username.equals(msg.username()) && password.equals(msg.password())) {
+        if (msg.decoderResult().isSuccess() && !msg.username().isEmpty() && !msg.password().isEmpty()
+                && username.equals(msg.username()) && password.equals(msg.password())) {
             // 认证成功，清除失败记录
             if (loginAttemptService != null) {
                 loginAttemptService.recordSuccess(clientIp);
             }
             ctx.writeAndFlush(new DefaultSocks5PasswordAuthResponse(Socks5PasswordAuthStatus.SUCCESS));
-            // 移除认证处理器，继续处理命令请求
+            Socks5CommandRequestHandler.enableCommands(ctx);
             ctx.pipeline().remove(this);
         } else {
             // 认证失败，记录失败次数

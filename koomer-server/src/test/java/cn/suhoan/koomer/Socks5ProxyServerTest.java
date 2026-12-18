@@ -5,18 +5,25 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioDatagramChannel;
+import io.netty.resolver.ResolvedAddressTypes;
 import io.netty.resolver.dns.DnsAddressResolverGroup;
 import io.netty.resolver.dns.DnsNameResolverBuilder;
+import io.netty.resolver.dns.SingletonDnsServerAddressStreamProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.*;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
@@ -27,7 +34,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class Socks5ProxyServerTest {
 
     private static final int TIMEOUT_MS = 3000;
-    private static final int CONNECT = 1, UDP_ASSOCIATE = 3;
+    private static final int CONNECT = 1, BIND = 2, UDP_ASSOCIATE = 3;
     private final EventLoopGroup boss = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
     private final EventLoopGroup worker = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
     private InetAddress loopback = InetAddress.ofLiteral("127.0.0.1");
@@ -50,18 +57,103 @@ class Socks5ProxyServerTest {
     }
 
     @Test
+    void pendingDnsDoesNotBlockAnotherConnectionOnSameWorker() throws Exception {
+        try (var dns = udp(); var waiting = new Socket(Proxy.NO_PROXY);
+             var localResolver = new DnsAddressResolverGroup(new DnsNameResolverBuilder()
+                     .datagramChannelType(NioDatagramChannel.class)
+                     .nameServerProvider(new SingletonDnsServerAddressStreamProvider(local(dns)))
+                     .resolvedAddressTypes(ResolvedAddressTypes.IPV4_ONLY)
+                     .hostsFileEntriesResolver((host, type) -> null)
+                     .optResourceEnabled(false).maxQueriesPerResolve(1))) {
+            server = new Socks5ProxyServer(loopback.getHostAddress(), 0).bind(boss, worker, localResolver).sync().channel();
+            negotiate(waiting);
+            var target = InetSocketAddress.createUnresolved("unresolved.test.", 443);
+            waiting.getOutputStream().write(frame(5, CONNECT, target, new byte[0]));
+            byte[] query = new byte[512];
+            var packet = new DatagramPacket(query, query.length);
+            dns.receive(packet);
+            // 先让同一工作线程完成另一条 TCP 连接的双向转发，再回复 NXDOMAIN。
+            verifyConnect("127.0.0.1");
+            query[2] = (byte) 0x81;
+            query[3] = (byte) 0x83;
+            dns.send(packet);
+            assertReceived(waiting, new byte[]{5, 4, 0, 1, 0, 0, 0, 0, 0, 0});
+            assertEquals(-1, waiting.getInputStream().read());
+        }
+    }
+
+    @Test
+    void wildcardBindIsForbidden() throws Exception {
+        try (var tcp = new Socket(Proxy.NO_PROXY)) {
+            negotiate(tcp);
+            tcp.getOutputStream().write(frame(5, BIND, new InetSocketAddress("0.0.0.0", 0), new byte[0]));
+            assertReceived(tcp, new byte[]{5, 2, 0, 1, 0, 0, 0, 0, 0, 0});
+            assertEquals(-1, tcp.getInputStream().read());
+        }
+    }
+
+    @Test
     void passwordAuthenticatedUdp() throws Exception {
         passwordAuth = true;
         roundTrip();
     }
 
     @Test
-    void wrongPasswordClosesControlConnection() throws Exception {
+    void noMatchingMethodClosesControlConnection() throws Exception {
         passwordAuth = true;
         try (var tcp = new Socket(Proxy.NO_PROXY)) {
-            negotiate(tcp);
-            assertNotEquals(0, authenticate(tcp, "wrong"));
+            connectProxy(tcp);
+            tcp.getOutputStream().write(new byte[]{5, 1, 0});
+            assertReceived(tcp, new byte[]{5, (byte) 0xff});
             assertEquals(-1, tcp.getInputStream().read());
+        }
+    }
+
+    @Test
+    void wrongPasswordClosesControlConnectionWithoutForwardingPipelinedConnect() throws Exception {
+        passwordAuth = true;
+        try (var target = new ServerSocket(0, 1, loopback); var tcp = new Socket(Proxy.NO_PROXY)) {
+            negotiate(tcp);
+            var address = (InetSocketAddress) target.getLocalSocketAddress();
+            tcp.getOutputStream().write(concat(credentials("wrong"), frame(5, CONNECT, address, new byte[]{1})));
+            assertNotEquals(0, authStatus(tcp));
+            assertEquals(-1, tcp.getInputStream().read());
+            target.setSoTimeout(400);
+            assertThrows(SocketTimeoutException.class, () -> target.accept().close());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void authenticatedConnectPreservesEarlyPayload(boolean split) throws Exception {
+        passwordAuth = true;
+        try (var target = new ServerSocket(0, 1, loopback); var tcp = new Socket(Proxy.NO_PROXY)) {
+            target.setSoTimeout(TIMEOUT_MS);
+            connectProxy(tcp);
+            byte[] greeting = {5, 1, 2}, auth = credentials("pass"), early = {9, 8, 7, 6};
+            byte[] request = frame(5, CONNECT, (InetSocketAddress) target.getLocalSocketAddress(), early);
+            var out = tcp.getOutputStream();
+            if (split) {
+                // 用前一阶段的响应隔开下一帧的两段，避免依赖 TCP 分包时机。
+                tcp.setTcpNoDelay(true);
+                out.write(greeting[0]);
+                out.write(concat(Arrays.copyOfRange(greeting, 1, greeting.length), Arrays.copyOf(auth, 3)));
+                assertReceived(tcp, new byte[]{5, 2});
+                out.write(concat(Arrays.copyOfRange(auth, 3, auth.length), Arrays.copyOf(request, 5)));
+                assertEquals(0, authStatus(tcp));
+                out.write(request, 5, request.length - 5);
+            } else {
+                out.write(concat(greeting, auth, request));
+                assertReceived(tcp, new byte[]{5, 2});
+                assertEquals(0, authStatus(tcp));
+            }
+            var bound = successReply(tcp);
+            try (var peer = target.accept()) {
+                assertEquals(peer.getRemoteSocketAddress(), bound);
+                peer.setSoTimeout(TIMEOUT_MS);
+                assertReceived(peer, early);
+                assertRelay(tcp, peer);
+            }
         }
     }
 
@@ -152,28 +244,155 @@ class Socks5ProxyServerTest {
                 session.reply(target, sender, new byte[]{2});
             }
             // 等待服务端处理 TCP 断开，确认端口已释放后再向旧地址发包。
-            awaitRebind(session.relay);
+            awaitRebind(() -> new DatagramSocket(session.relay));
             target.setSoTimeout(400);
             send(client, session.relay, frame(0, 0, local(target), new byte[]{3}));
             assertThrows(SocketTimeoutException.class, () -> receive(target, new byte[]{3}));
         }
     }
 
-    @Test
-    void connectRelaysTcpInBothDirections() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"127.0.0.1", "echo.test", "::1"})
+    void connectRelaysTcpInBothDirections(String host) throws Exception {
+        verifyConnect(host);
+    }
+
+    private void verifyConnect(String host) throws Exception {
+        selectLoopback(host);
+        try (var target = new ServerSocket(0, 1, loopback); var tcp = new Socket(Proxy.NO_PROXY)) {
+            target.setSoTimeout(TIMEOUT_MS);
+            negotiate(tcp);
+            var bound = command(tcp, CONNECT, destination(host, target.getLocalPort()));
+            try (var peer = target.accept()) {
+                assertEquals(peer.getRemoteSocketAddress(), bound);
+                peer.setSoTimeout(TIMEOUT_MS);
+                assertRelay(tcp, peer);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, 0, 1, 5", "99, 0, 1, 7", "1, 0, 99, 8", "1, 1, 1, 1"})
+    void refusedConnectAndInvalidCommandsReturnExpectedReply(int cmd, int rsv, int atyp, int rep) throws Exception {
+        // 占用动态 TCP 端口但不监听，避免先释放端口再 CONNECT 的竞争。
+        try (var reserved = new Socket(Proxy.NO_PROXY); var tcp = new Socket(Proxy.NO_PROXY)) {
+            reserved.bind(new InetSocketAddress(loopback, 0));
+            negotiate(tcp);
+            byte[] request = frame(5, cmd, (InetSocketAddress) reserved.getLocalSocketAddress(), new byte[0]);
+            request[2] = (byte) rsv;
+            request[3] = (byte) atyp;
+            tcp.getOutputStream().write(request);
+            assertReceived(tcp, new byte[]{5, (byte) rep, 0, 1});
+            assertEquals(6, tcp.getInputStream().readNBytes(6).length);
+            assertEquals(-1, tcp.getInputStream().read());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void connectAllowsFullReplyAfterHalfClose(boolean clientFirst) throws Exception {
         try (var target = new ServerSocket(0, 1, loopback); var tcp = new Socket(Proxy.NO_PROXY)) {
             target.setSoTimeout(TIMEOUT_MS);
             negotiate(tcp);
             command(tcp, CONNECT, (InetSocketAddress) target.getLocalSocketAddress());
             try (var peer = target.accept()) {
                 peer.setSoTimeout(TIMEOUT_MS);
-                byte[] request = {1, 2, 3}, response = {4, 5};
-                tcp.getOutputStream().write(request);
-                assertArrayEquals(request, peer.getInputStream().readNBytes(request.length));
-                peer.getOutputStream().write(response);
-                assertArrayEquals(response, tcp.getInputStream().readNBytes(response.length));
+                Socket first = clientFirst ? tcp : peer, second = clientFirst ? peer : tcp;
+                sendAndHalfClose(first, second, new byte[]{1, 2, 3});
+                byte[] reply = new byte[32768];
+                new Random(42).nextBytes(reply);
+                sendAndHalfClose(second, first, reply);
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"127.0.0.1", "echo.test", "::1"})
+    void bindAcceptsOnePeerFromAnySourcePort(String host) throws Exception {
+        selectLoopback(host);
+        try (var tcp = new Socket(Proxy.NO_PROXY); var peer = new Socket(Proxy.NO_PROXY);
+             var extra = new Socket(Proxy.NO_PROXY)) {
+            negotiate(tcp);
+            var listener = command(tcp, BIND, destination(host, 0));
+            connectBoundPeer(tcp, peer, listener);
+            assertThrows(ConnectException.class, () -> extra.connect(listener, TIMEOUT_MS));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void bindRejectsWrongPeerAndKeepsListening(boolean wrongIp) throws Exception {
+        try (var tcp = new Socket(Proxy.NO_PROXY); var peer = new Socket(Proxy.NO_PROXY);
+             var wrong = new Socket(Proxy.NO_PROXY)) {
+            peer.bind(new InetSocketAddress(loopback, 0));
+            if (wrongIp) {
+                try {
+                    wrong.bind(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.2"), 0));
+                } catch (BindException e) {
+                    assumeTrue(false, "第二个回环地址不可用 " + e);
+                }
+            }
+            negotiate(tcp);
+            // 端口为零时仅校验 IP，非零时用相同 IP 的其他端口验证端口限制。
+            var expected = new InetSocketAddress(loopback, wrongIp ? 0 : peer.getLocalPort());
+            var listener = command(tcp, BIND, expected);
+            wrong.connect(listener, TIMEOUT_MS);
+            wrong.setSoTimeout(TIMEOUT_MS);
+            try {
+                assertEquals(-1, wrong.getInputStream().read());
+            } catch (SocketException reset) {
+                // 对端直接复位连接也表示拒绝。
+            }
+            connectBoundPeer(tcp, peer, listener);
+        }
+    }
+
+    private void connectBoundPeer(Socket tcp, Socket peer, InetSocketAddress listener) throws IOException {
+        peer.connect(listener, TIMEOUT_MS);
+        peer.setSoTimeout(TIMEOUT_MS);
+        assertEquals(peer.getLocalSocketAddress(), successReply(tcp));
+        assertRelay(tcp, peer);
+    }
+
+    @Test
+    void closingControlReleasesPendingBindListener() throws Exception {
+        InetSocketAddress listener;
+        try (var tcp = new Socket(Proxy.NO_PROXY)) {
+            negotiate(tcp);
+            listener = command(tcp, BIND, new InetSocketAddress(loopback, 0));
+        }
+        awaitRebind(() -> new ServerSocket(listener.getPort(), 1, listener.getAddress()));
+    }
+
+    private void selectLoopback(String host) {
+        if ("::1".equals(host)) {
+            loopback = InetAddress.ofLiteral(host);
+            checkIpv6Support();
+        }
+    }
+
+    private InetSocketAddress destination(String host, int port) {
+        return "echo.test".equals(host) ? InetSocketAddress.createUnresolved(host, port)
+                : new InetSocketAddress(loopback, port);
+    }
+
+    private static void sendAndHalfClose(Socket from, Socket to, byte[] bytes) throws IOException {
+        from.getOutputStream().write(bytes);
+        from.shutdownOutput();
+        assertReceived(to, bytes);
+        assertEquals(-1, to.getInputStream().read());
+    }
+
+    private static void assertRelay(Socket tcp, Socket peer) throws IOException {
+        byte[] request = {1, 2, 3}, response = {4, 5};
+        tcp.getOutputStream().write(request);
+        assertReceived(peer, request);
+        peer.getOutputStream().write(response);
+        assertReceived(tcp, response);
+    }
+
+    private static void assertReceived(Socket socket, byte[] bytes) throws IOException {
+        assertArrayEquals(bytes, socket.getInputStream().readNBytes(bytes.length));
     }
 
     private void roundTrip() throws Exception {
@@ -184,23 +403,35 @@ class Socks5ProxyServerTest {
         }
     }
 
-    private void negotiate(Socket tcp) throws Exception {
+    private void connectProxy(Socket tcp) throws Exception {
         if (server == null) {
             server = new Socks5ProxyServer(loopback.getHostAddress(), 0, passwordAuth, "user", "pass")
                     .bind(boss, worker, resolver).sync().channel();
         }
         tcp.connect(server.localAddress(), TIMEOUT_MS);
         tcp.setSoTimeout(TIMEOUT_MS);
-        byte method = (byte) (passwordAuth ? 2 : 0);
-        tcp.getOutputStream().write(new byte[]{5, 1, method});
-        assertArrayEquals(new byte[]{5, method}, tcp.getInputStream().readNBytes(2));
     }
 
-    private static int authenticate(Socket tcp, String password) throws IOException {
-        var out = tcp.getOutputStream();
-        out.write(1);
-        out.write(prefixed("user"));
-        out.write(prefixed(password));
+    private void negotiate(Socket tcp) throws Exception {
+        connectProxy(tcp);
+        byte method = (byte) (passwordAuth ? 2 : 0);
+        tcp.getOutputStream().write(new byte[]{5, 1, method});
+        assertReceived(tcp, new byte[]{5, method});
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        var bytes = new ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            bytes.writeBytes(part);
+        }
+        return bytes.toByteArray();
+    }
+
+    private static byte[] credentials(String password) {
+        return concat(new byte[]{1}, prefixed("user"), prefixed(password));
+    }
+
+    private static int authStatus(Socket tcp) throws IOException {
         var in = new DataInputStream(tcp.getInputStream());
         assertEquals(1, in.readUnsignedByte());
         return in.readUnsignedByte();
@@ -209,13 +440,18 @@ class Socks5ProxyServerTest {
     private Association associate(Socket tcp, DatagramSocket client) throws Exception {
         negotiate(tcp);
         if (passwordAuth) {
-            assertEquals(0, authenticate(tcp, "pass"));
+            tcp.getOutputStream().write(credentials("pass"));
+            assertEquals(0, authStatus(tcp));
         }
         return new Association(client, command(tcp, UDP_ASSOCIATE, local(client)));
     }
 
     private InetSocketAddress command(Socket tcp, int cmd, InetSocketAddress address) throws IOException {
         tcp.getOutputStream().write(frame(5, cmd, address, new byte[0]));
+        return successReply(tcp);
+    }
+
+    private InetSocketAddress successReply(Socket tcp) throws IOException {
         var in = new DataInputStream(tcp.getInputStream());
         assertArrayEquals(new byte[]{5, 0, 0}, in.readNBytes(3));
         assertEquals(loopback instanceof Inet6Address ? 4 : 1, in.readUnsignedByte());
@@ -274,10 +510,10 @@ class Socks5ProxyServerTest {
         return packet.getSocketAddress();
     }
 
-    private static void awaitRebind(InetSocketAddress address) throws Exception {
+    private static void awaitRebind(Callable<? extends AutoCloseable> bind) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
         while (true) {
-            try (var ignored = new DatagramSocket(address)) {
+            try (var ignored = bind.call()) {
                 return;
             } catch (BindException e) {
                 if (System.nanoTime() >= deadline) {

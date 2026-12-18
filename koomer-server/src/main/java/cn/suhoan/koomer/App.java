@@ -11,7 +11,7 @@ import picocli.CommandLine.Option;
  * @author wangzefeng
  * @date 2025/9/12
  */
-@Command(name = "koomer", mixinStandardHelpOptions = true, version = "koomer 1.1",
+@Command(name = "koomer", mixinStandardHelpOptions = true, version = "koomer 1.2",
         description = "A high-performance SOCKS5 proxy server based on Netty.")
 public class App implements Runnable {
 

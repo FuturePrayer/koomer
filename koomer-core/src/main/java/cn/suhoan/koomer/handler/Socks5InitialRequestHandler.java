@@ -6,6 +6,7 @@ import io.netty.handler.codec.socksx.v5.DefaultSocks5InitialResponse;
 import io.netty.handler.codec.socksx.v5.Socks5AuthMethod;
 import io.netty.handler.codec.socksx.v5.Socks5InitialRequest;
 import io.netty.handler.codec.socksx.v5.Socks5InitialResponse;
+import io.netty.handler.codec.socksx.v5.Socks5PasswordAuthRequestDecoder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,20 +54,21 @@ public class Socks5InitialRequestHandler extends SimpleChannelInboundHandler<Soc
             }
         }
 
-        if (!enableAuth && msg.authMethods().contains(Socks5AuthMethod.NO_AUTH)) {
-            // 支持无认证
-            Socks5InitialResponse response = new DefaultSocks5InitialResponse(Socks5AuthMethod.NO_AUTH);
-            ctx.writeAndFlush(response);
-        } else if (enableAuth && msg.authMethods().contains(Socks5AuthMethod.PASSWORD)) {
-            // 支持密码认证
-            Socks5InitialResponse response = new DefaultSocks5InitialResponse(Socks5AuthMethod.PASSWORD);
-            ctx.writeAndFlush(response);
-            // 添加密码认证处理器
-            ctx.pipeline().addLast(new Socks5PasswordAuthRequestHandler(username, password, loginAttemptService));
-        } else {
-            // 不支持其他认证方式
-            Socks5InitialResponse response = new DefaultSocks5InitialResponse(Socks5AuthMethod.UNACCEPTED);
-            ctx.writeAndFlush(response).addListener(future -> ctx.close());
+        Socks5AuthMethod method = enableAuth ? Socks5AuthMethod.PASSWORD : Socks5AuthMethod.NO_AUTH;
+        if (!msg.decoderResult().isSuccess() || !msg.authMethods().contains(method)) {
+            ctx.writeAndFlush(new DefaultSocks5InitialResponse(Socks5AuthMethod.UNACCEPTED))
+                    .addListener(future -> ctx.close());
+            return;
         }
+
+        ctx.writeAndFlush(new DefaultSocks5InitialResponse(method));
+        if (enableAuth) {
+            ctx.pipeline().addAfter(ctx.name(), "passwordDecoder", new Socks5PasswordAuthRequestDecoder());
+            ctx.pipeline().addAfter("passwordDecoder", null,
+                    new Socks5PasswordAuthRequestHandler(username, password, loginAttemptService));
+        } else {
+            Socks5CommandRequestHandler.enableCommands(ctx);
+        }
+        ctx.pipeline().remove(this);
     }
 }

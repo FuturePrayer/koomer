@@ -9,9 +9,7 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
-import io.netty.handler.codec.socksx.v5.Socks5CommandRequestDecoder;
 import io.netty.handler.codec.socksx.v5.Socks5InitialRequestDecoder;
-import io.netty.handler.codec.socksx.v5.Socks5PasswordAuthRequestDecoder;
 import io.netty.handler.codec.socksx.v5.Socks5ServerEncoder;
 import io.netty.resolver.AddressResolverGroup;
 import io.netty.resolver.dns.DnsAddressResolverGroup;
@@ -81,16 +79,8 @@ public class Socks5ProxyServer {
                     protected void initChannel(SocketChannel ch) {
                         ch.pipeline()
                                 .addLast(Socks5ServerEncoder.DEFAULT)
-                                .addLast(new Socks5InitialRequestDecoder());
-                        if (enableAuth) {
-                            ch.pipeline()
-                                    .addLast(new Socks5InitialRequestHandler(enableAuth, username, password, loginAttemptService))
-                                    .addLast(new Socks5PasswordAuthRequestDecoder());
-                        } else {
-                            ch.pipeline().addLast(new Socks5InitialRequestHandler());
-                        }
-                        ch.pipeline()
-                                .addLast(new Socks5CommandRequestDecoder())
+                                .addLast(new Socks5InitialRequestDecoder())
+                                .addLast(new Socks5InitialRequestHandler(enableAuth, username, password, loginAttemptService))
                                 .addLast(new Socks5CommandRequestHandler(resolvers));
                     }
                 })
